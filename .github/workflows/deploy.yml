@@ -1,0 +1,121 @@
+﻿name: Deploy ms-administracion-archivos
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'pom.xml'
+      - 'mvnw'
+      - '.mvn/**'
+      - 'Dockerfile'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-ms-administracion-archivos
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar codigo
+        uses: actions/checkout@v4
+
+      - name: Configurar Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Compilar proyecto
+        run: |
+          chmod +x mvnw
+          ./mvnw -B clean package -DskipTests
+          test -f target/ms-administracion-archivos-1.0.0.jar
+
+      - name: Configurar SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+          printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Transferir JAR a EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          scp -i ~/.ssh/ec2_key \
+            target/ms-administracion-archivos-1.0.0.jar \
+            "$EC2_USER@$EC2_HOST:/home/ubuntu/eft-deploy/app-new.jar"
+
+      - name: Construir y desplegar contenedor
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          IMAGE_TAG: github-${{ github.sha }}
+          BACKUP_NAME: ms-administracion-archivos-backup-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          ssh -i ~/.ssh/ec2_key "$EC2_USER@$EC2_HOST" \
+            "bash -s -- '$IMAGE_TAG' '$BACKUP_NAME'" <<'REMOTE'
+          set -Eeuo pipefail
+
+          IMAGE_TAG="$1"
+          BACKUP_NAME="$2"
+          DEPLOY_DIR="/home/ubuntu/eft-deploy"
+          CONTAINER="ms-administracion-archivos"
+
+          cd "$DEPLOY_DIR"
+
+          test -f .env
+          test -f Dockerfile
+          docker network inspect tickets-net >/dev/null
+
+          docker inspect "$CONTAINER" >/dev/null
+
+          mv app-new.jar app.jar
+          docker build -t "ms-administracion-archivos:$IMAGE_TAG" .
+
+          docker stop "$CONTAINER"
+          docker rename "$CONTAINER" "$BACKUP_NAME"
+
+          if ! docker run -d \
+            --name "$CONTAINER" \
+            --env-file "$DEPLOY_DIR/.env" \
+            -p 8080:8080 \
+            --network tickets-net \
+            -v /app/efs:/app/efs \
+            -v /home/ubuntu/.aws:/root/.aws:ro \
+            "ms-administracion-archivos:$IMAGE_TAG"; then
+
+            docker rename "$BACKUP_NAME" "$CONTAINER"
+            docker start "$CONTAINER"
+            exit 1
+          fi
+
+          sleep 20
+
+          if [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER")" != "true" ]; then
+            docker logs --tail 100 "$CONTAINER" || true
+            docker rm -f "$CONTAINER" || true
+            docker rename "$BACKUP_NAME" "$CONTAINER"
+            docker start "$CONTAINER"
+            exit 1
+          fi
+
+          echo "Contenedor nuevo en ejecucion."
+          echo "Contenedor anterior conservado como: $BACKUP_NAME"
+          docker ps --filter "name=ms-administracion-archivos"
+          REMOTE
