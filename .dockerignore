@@ -1,0 +1,15 @@
+﻿target/
+.git/
+.gitignore
+.vscode/
+.settings/
+.project
+.classpath
+.factorypath
+storage/
+.env
+.env.*
+*.pem
+*.key
+application-local.properties
+application-secret.properties
