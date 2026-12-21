@@ -22,7 +22,6 @@ public class TicketConsumer {
     private final TicketRepository ticketRepository;
     private final TicketPdfService ticketPdfService;
     private final AwsS3Service awsS3Service;
-
     @Value("${app.s3.bucket}")
     private String bucket;
 

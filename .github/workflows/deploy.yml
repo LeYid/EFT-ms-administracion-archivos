@@ -1,4 +1,4 @@
-﻿name: Deploy ms-administracion-archivos
+name: Deploy ms-administracion-archivos
 
 on:
   push:
@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   build-and-deploy:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
 
     steps:
       - name: Descargar codigo
@@ -41,39 +41,18 @@ jobs:
           ./mvnw -B clean package -DskipTests
           test -f target/ms-administracion-archivos-1.0.0.jar
 
-      - name: Configurar SSH
-        env:
-          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
-          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+      - name: Preparar JAR en EC2
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
-          chmod 600 ~/.ssh/ec2_key
-          printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-
-      - name: Transferir JAR a EC2
-        env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
-        run: |
-          scp -i ~/.ssh/ec2_key \
-            target/ms-administracion-archivos-1.0.0.jar \
-            "$EC2_USER@$EC2_HOST:/home/ubuntu/eft-deploy/app-new.jar"
+          cp target/ms-administracion-archivos-1.0.0.jar \
+            /home/ubuntu/eft-deploy/app-new.jar
 
       - name: Construir y desplegar contenedor
         env:
-          EC2_HOST: ${{ secrets.EC2_HOST }}
-          EC2_USER: ${{ secrets.EC2_USER }}
           IMAGE_TAG: github-${{ github.sha }}
           BACKUP_NAME: ms-administracion-archivos-backup-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          ssh -i ~/.ssh/ec2_key "$EC2_USER@$EC2_HOST" \
-            "bash -s -- '$IMAGE_TAG' '$BACKUP_NAME'" <<'REMOTE'
           set -Eeuo pipefail
 
-          IMAGE_TAG="$1"
-          BACKUP_NAME="$2"
           DEPLOY_DIR="/home/ubuntu/eft-deploy"
           CONTAINER="ms-administracion-archivos"
 
@@ -82,17 +61,20 @@ jobs:
           test -f .env
           test -f Dockerfile
           docker network inspect tickets-net >/dev/null
-
           docker inspect "$CONTAINER" >/dev/null
 
           mv app-new.jar app.jar
+
           docker build -t "ms-administracion-archivos:$IMAGE_TAG" .
 
-          docker stop "$CONTAINER"
+          if [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER")" = "true" ]; then
+            docker stop "$CONTAINER"
+          fi
           docker rename "$CONTAINER" "$BACKUP_NAME"
 
           if ! docker run -d \
             --name "$CONTAINER" \
+            --restart no \
             --env-file "$DEPLOY_DIR/.env" \
             -p 8080:8080 \
             --network tickets-net \
@@ -115,7 +97,6 @@ jobs:
             exit 1
           fi
 
-          echo "Contenedor nuevo en ejecucion."
-          echo "Contenedor anterior conservado como: $BACKUP_NAME"
+          echo "Nuevo contenedor en ejecucion."
+          echo "Respaldo anterior: $BACKUP_NAME"
           docker ps --filter "name=ms-administracion-archivos"
-          REMOTE
